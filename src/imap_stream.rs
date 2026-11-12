@@ -122,8 +122,7 @@ impl<R: Read + Write + Unpin> ImapStream<R> {
                     if remaining.len() < Self::CAPACITY_INITIAL {
                         self.buffer.reserve(Self::CAPACITY_INITIAL);
                     }
-                    self.buffer
-                        .extend_from_slice(&buf[buf.len() - remaining.len()..]);
+                    self.buffer.extend_from_slice(remaining);
                     Ok(response)
                 }
                 Err(nom::Err::Incomplete(Needed::Size(min))) => {
@@ -191,7 +190,9 @@ impl<R: Read + Write + Unpin> ImapStream<R> {
                 let capacity = this.buffer.capacity();
                 // Unfortunate, but async-std has no way to read into MaybeUninit
                 this.buffer.resize(capacity, 0);
-                let spare_capacity = &mut this.buffer[start..capacity];
+                let Some(spare_capacity) = this.buffer.get_mut(start..capacity) else {
+                    return Poll::Ready(Some(Err(std::io::Error::other("Indexing error"))));
+                };
                 match Pin::new(&mut this.inner).poll_read(cx, spare_capacity) {
                     Poll::Ready(Ok(n)) => {
                         this.buffer.truncate(start + n);
