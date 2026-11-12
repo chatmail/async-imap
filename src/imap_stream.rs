@@ -189,7 +189,9 @@ impl<R: Read + Write + Unpin> ImapStream<R> {
                 let capacity = this.buffer.capacity();
                 // Unfortunate, but async-std has no way to read into MaybeUninit
                 this.buffer.resize(capacity, 0);
-                let spare_capacity = &mut this.buffer[start..capacity];
+                let Some(spare_capacity) = this.buffer.get_mut(start..capacity) else {
+                    return Poll::Ready(Some(Err(std::io::Error::other("Indexing error"))));
+                };
                 match Pin::new(&mut this.inner).poll_read(cx, spare_capacity) {
                     Poll::Ready(Ok(n)) => {
                         this.buffer.truncate(start + n);
