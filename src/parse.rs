@@ -590,6 +590,33 @@ mod tests {
 
     #[cfg_attr(feature = "runtime-tokio", tokio::test)]
     #[cfg_attr(feature = "runtime-async-std", async_std::test)]
+    async fn parse_fetches_gmail_thrid() {
+        let (send, recv) = bounded(10);
+        let responses =
+            input_stream(&["* 12 FETCH (UID 4827943 X-GM-THRID 1278455344230334865)\r\n"]);
+        let mut stream = async_std::stream::from_iter(responses);
+        let id = RequestId("a".into());
+
+        let fetches = parse_fetches(&mut stream, send, id)
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert!(recv.is_empty());
+
+        assert_eq!(fetches.len(), 1);
+        assert_eq!(fetches[0].uid, Some(4827943));
+        let thrid = fetches[0]
+            .fetch_response_attrs()
+            .iter()
+            .find_map(|attr| match attr {
+                imap_proto::types::AttributeValue::GmailThrId(id) => Some(*id),
+                _ => None,
+            });
+        assert_eq!(thrid, Some(1278455344230334865));
+    }
+
+    #[cfg_attr(feature = "runtime-tokio", tokio::test)]
+    #[cfg_attr(feature = "runtime-async-std", async_std::test)]
     async fn parse_names_w_unilateral() {
         let (send, recv) = bounded(10);
         let responses = input_stream(&[

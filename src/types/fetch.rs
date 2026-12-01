@@ -267,19 +267,13 @@ impl Fetch {
         }
     }
 
-    /// Extract the `X-GM-THRID` of a `FETCH` response
+    /// All attributes of the `FETCH` response, in the order the server sent them.
     ///
-    /// See [Access to the Gmail thread ID: X-GM-THRID](https://developers.google.com/workspace/gmail/imap/imap-extensions#access_to_the_gmail_thread_id_x-gm-thrid)
-    /// for details.
-    pub fn gmail_thrid(&self) -> Option<&u64> {
+    /// Use this to read attributes that have no dedicated accessor,
+    /// such as provider-specific extensions like Gmail's `X-GM-THRID`.
+    pub fn fetch_response_attrs(&self) -> &[AttributeValue<'_>] {
         if let Response::Fetch(_, attrs) = self.response.parsed() {
             attrs
-                .iter()
-                .filter_map(|av| match av {
-                    AttributeValue::GmailThrId(id) => Some(id),
-                    _ => None,
-                })
-                .next()
         } else {
             unreachable!()
         }
