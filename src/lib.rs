@@ -74,15 +74,15 @@
 //!
 //! See the `examples/` directory for usage examples.
 #![warn(missing_docs)]
-#![deny(rust_2018_idioms, unsafe_code)]
+#![forbid(unsafe_code)]
+#![deny(rust_2018_idioms)]
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
 #[cfg(not(any(feature = "runtime-tokio", feature = "runtime-async-std")))]
 compile_error!("one of 'runtime-async-std' or 'runtime-tokio' features must be enabled");
 
 #[cfg(all(feature = "runtime-tokio", feature = "runtime-async-std"))]
 compile_error!("only one of 'runtime-async-std' or 'runtime-tokio' features must be enabled");
-#[macro_use]
-extern crate pin_utils;
 
 // Reexport imap_proto for easier access.
 pub use imap_proto;

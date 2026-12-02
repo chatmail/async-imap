@@ -10,13 +10,15 @@ use async_std::io::{Read, Write, WriteExt};
 use base64::Engine as _;
 use extensions::id::{format_identification, parse_id};
 use extensions::quota::parse_get_quota_root;
-use futures::{io, Stream, TryStreamExt};
-use imap_proto::{Metadata, RequestId, Response};
+use futures_util::{Stream, TryStreamExt, io};
+use imap_proto::rfc5464::Metadata;
+use imap_proto::{RequestId, Response};
+use pin_project::pin_project;
 #[cfg(feature = "runtime-tokio")]
 use tokio::io::{AsyncRead as Read, AsyncWrite as Write, AsyncWriteExt};
 
 use super::authenticator::Authenticator;
-use super::error::{Error, ParseError, Result, ValidateError};
+use super::error::{Error, ParseError, Result, StatusResponse, ValidateError};
 use super::parse::*;
 use super::types::*;
 use crate::extensions::{self, quota::parse_get_quota};
@@ -38,7 +40,9 @@ macro_rules! quote {
 // Both `Client` and `Session` deref to [`Connection`](struct.Connection.html), the underlying
 // primitives type.
 #[derive(Debug)]
+#[pin_project]
 pub struct Session<T: Read + Write + Unpin + fmt::Debug> {
+    #[pin]
     pub(crate) conn: Connection<T>,
     pub(crate) unsolicited_responses_tx: channel::Sender<UnsolicitedResponse>,
 
@@ -46,10 +50,6 @@ pub struct Session<T: Read + Write + Unpin + fmt::Debug> {
     /// [unilateral server responses in RFC 3501](https://tools.ietf.org/html/rfc3501#section-7).
     pub unsolicited_responses: channel::Receiver<UnsolicitedResponse>,
 }
-
-impl<T: Read + Write + Unpin + fmt::Debug> Unpin for Session<T> {}
-impl<T: Read + Write + Unpin + fmt::Debug> Unpin for Client<T> {}
-impl<T: Read + Write + Unpin + fmt::Debug> Unpin for Connection<T> {}
 
 // Make it possible to access the inner connection and modify its settings, such as read/write
 // timeouts.
@@ -74,7 +74,9 @@ pub struct Client<T: Read + Write + Unpin + fmt::Debug> {
 /// The underlying primitives type. Both `Client`(unauthenticated) and `Session`(after succesful
 /// login) use a `Connection` internally for the TCP stream primitives.
 #[derive(Debug)]
+#[pin_project]
 pub struct Connection<T: Read + Write + Unpin + fmt::Debug> {
+    #[pin]
     pub(crate) stream: ImapStream<T>,
 
     /// Manages the request ids.
@@ -181,19 +183,52 @@ impl<T: Read + Write + Unpin + fmt::Debug + Send> Client<T> {
     /// # }) }
     /// ```
     pub async fn login<U: AsRef<str>, P: AsRef<str>>(
-        mut self,
+        self,
         username: U,
         password: P,
     ) -> ::std::result::Result<Session<T>, (Error, Client<T>)> {
+        let (session, _capabilities) = self.login_with_capabilities(username, password).await?;
+        Ok(session)
+    }
+
+    /// Logs in to the IMAP server.
+    ///
+    /// Upon sucess returns a [`Session`] instance
+    /// and optional capabilities if
+    /// the response contained `CAPABILITY` response code.
+    pub async fn login_with_capabilities<U: AsRef<str>, P: AsRef<str>>(
+        mut self,
+        username: U,
+        password: P,
+    ) -> ::std::result::Result<(Session<T>, Option<Capabilities>), (Error, Client<T>)> {
         let u = ok_or_unauth_client_err!(validate_str(username.as_ref()), self);
         let p = ok_or_unauth_client_err!(validate_str(password.as_ref()), self);
-        ok_or_unauth_client_err!(
-            self.run_command_and_check_ok(&format!("LOGIN {u} {p}"), None)
-                .await,
-            self
-        );
 
-        Ok(Session::new(self.conn))
+        let id = ok_or_unauth_client_err!(self.run_command(&format!("LOGIN {u} {p}")).await, self);
+        loop {
+            let Some(res) = ok_or_unauth_client_err!(self.stream.try_next().await, self) else {
+                return Err((Error::ConnectionLost, self));
+            };
+
+            if let Response::Done { tag, .. } = res.parsed()
+                && *tag == id
+            {
+                let res = ok_or_unauth_client_err!(self.check_status_ok(res), self);
+
+                let capabilities = if let Response::Done { outcome, .. } = res.parsed()
+                    && let Some(imap_proto::ResponseCode::Capabilities(capabilities)) =
+                        &outcome.code
+                {
+                    use crate::types::{Capabilities, Capability};
+                    let capability_set: HashSet<Capability> =
+                        capabilities.iter().map(Capability::from).collect();
+                    Some(Capabilities(capability_set))
+                } else {
+                    None
+                };
+                return Ok((Session::new(self.conn), capabilities));
+            }
+        }
     }
 
     /// Authenticate with the server using the given custom `authenticator` to handle the server's
@@ -266,8 +301,8 @@ impl<T: Read + Write + Unpin + fmt::Debug + Send> Client<T> {
                 return Err((Error::ConnectionLost, self));
             };
             match res.parsed() {
-                Response::Continue { information, .. } => {
-                    let challenge = if let Some(text) = information {
+                Response::Continue(outcome) => {
+                    let challenge = if let Some(text) = &outcome.information {
                         ok_or_unauth_client_err!(
                             base64::engine::general_purpose::STANDARD
                                 .decode(text.as_ref())
@@ -299,10 +334,8 @@ impl<T: Read + Write + Unpin + fmt::Debug + Send> Client<T> {
 }
 
 impl<T: Read + Write + Unpin + fmt::Debug + Send> Session<T> {
-    unsafe_pinned!(conn: Connection<T>);
-
     pub(crate) fn get_stream(self: Pin<&mut Self>) -> Pin<&mut ImapStream<T>> {
-        self.conn().stream()
+        self.project().conn.project().stream
     }
 
     // not public, just to avoid duplicating the channel creation code
@@ -765,7 +798,7 @@ impl<T: Read + Write + Unpin + fmt::Debug + Send> Session<T> {
     /// use async_std::net::TcpStream;
     /// #[cfg(feature = "runtime-tokio")]
     /// use tokio::net::TcpStream;
-    /// use futures::TryStreamExt;
+    /// use futures_util::TryStreamExt;
     ///
     /// async fn delete(seq: Seq, s: &mut Session<TcpStream>) -> Result<()> {
     ///     let updates_stream = s.store(format!("{}", seq), "+FLAGS (\\Deleted)").await?;
@@ -962,7 +995,7 @@ impl<T: Read + Write + Unpin + fmt::Debug + Send> Session<T> {
         &mut self,
         reference_name: Option<&str>,
         mailbox_pattern: Option<&str>,
-    ) -> Result<impl Stream<Item = Result<Name>> + '_ + Send> {
+    ) -> Result<impl Stream<Item = Result<Name>> + '_ + Send + use<'_, T>> {
         let id = self
             .run_command(&format!(
                 "LIST {} {}",
@@ -998,7 +1031,7 @@ impl<T: Read + Write + Unpin + fmt::Debug + Send> Session<T> {
         &mut self,
         reference_name: Option<&str>,
         mailbox_pattern: Option<&str>,
-    ) -> Result<impl Stream<Item = Result<Name>> + '_ + Send> {
+    ) -> Result<impl Stream<Item = Result<Name>> + '_ + Send + use<'_, T>> {
         let id = self
             .run_command(&format!(
                 "LSUB {} {}",
@@ -1132,12 +1165,16 @@ impl<T: Read + Write + Unpin + fmt::Debug + Send> Session<T> {
             ))
             .await?;
 
-        let Some(res) = self.read_response().await? else {
-            return Err(Error::Append);
-        };
-        let Response::Continue { .. } = res.parsed() else {
-            return Err(Error::Append);
-        };
+        loop {
+            let Some(res) = self.read_response().await? else {
+                return Err(Error::Append);
+            };
+            match res.parsed() {
+                Response::Continue { .. } => break,
+                Response::Done { tag, .. } if tag == &id => return Err(Error::Append),
+                _ => handle_unilateral(res, self.unsolicited_responses_tx.clone()),
+            }
+        }
 
         self.stream.as_mut().write_all(content).await?;
         self.stream.as_mut().write_all(b"\r\n").await?;
@@ -1351,8 +1388,6 @@ impl<T: Read + Write + Unpin + fmt::Debug + Send> Session<T> {
 }
 
 impl<T: Read + Write + Unpin + fmt::Debug> Connection<T> {
-    unsafe_pinned!(stream: ImapStream<T>);
-
     /// Gets a reference to the underlying stream.
     pub fn get_ref(&self) -> &T {
         self.stream.get_ref()
@@ -1383,7 +1418,7 @@ impl<T: Read + Write + Unpin + fmt::Debug> Connection<T> {
     }
 
     pub(crate) async fn run_command(&mut self, command: &str) -> Result<RequestId> {
-        let request_id = self.request_ids.next().unwrap(); // safe: never returns Err
+        let request_id = self.request_ids.next();
         self.stream
             .encode(Request(Some(request_id.clone()), command.as_bytes().into()))
             .await?;
@@ -1408,10 +1443,9 @@ impl<T: Read + Write + Unpin + fmt::Debug> Connection<T> {
         id: &RequestId,
         unsolicited: Option<channel::Sender<UnsolicitedResponse>>,
     ) -> Result<()> {
-        if let Some(first_res) = self.stream.try_next().await? {
-            self.check_done_ok_from(id, unsolicited, first_res).await
-        } else {
-            Err(Error::ConnectionLost)
+        match self.stream.try_next().await? {
+            Some(first_res) => self.check_done_ok_from(id, unsolicited, first_res).await,
+            _ => Err(Error::ConnectionLost),
         }
     }
 
@@ -1422,16 +1456,11 @@ impl<T: Read + Write + Unpin + fmt::Debug> Connection<T> {
         mut response: ResponseData,
     ) -> Result<()> {
         loop {
-            if let Response::Done {
-                status,
-                code,
-                information,
-                tag,
-            } = response.parsed()
-            {
-                self.check_status_ok(status, code.as_ref(), information.as_deref())?;
+            if let Response::Done { tag, .. } = response.parsed() {
+                let done = tag == id;
+                response = self.check_status_ok(response)?;
 
-                if tag == id {
+                if done {
                     return Ok(());
                 }
             }
@@ -1447,19 +1476,23 @@ impl<T: Read + Write + Unpin + fmt::Debug> Connection<T> {
         }
     }
 
-    pub(crate) fn check_status_ok(
-        &self,
-        status: &imap_proto::Status,
-        code: Option<&imap_proto::ResponseCode<'_>>,
-        information: Option<&str>,
-    ) -> Result<()> {
+    /// Returns the status response if its status is OK, or the matching error.
+    pub(crate) fn check_status_ok(&self, response: ResponseData) -> Result<ResponseData> {
         use imap_proto::Status;
+        let (status, outcome) = match response.parsed() {
+            Response::Done {
+                status, outcome, ..
+            }
+            | Response::Data { status, outcome } => (status, outcome),
+            _ => return Ok(response),
+        };
         match status {
-            Status::Ok => Ok(()),
-            Status::Bad => Err(Error::Bad(format!("code: {code:?}, info: {information:?}"))),
-            Status::No => Err(Error::No(format!("code: {code:?}, info: {information:?}"))),
+            Status::Ok => Ok(response),
+            Status::Bad => Err(Error::Bad(StatusResponse::new(response))),
+            Status::No => Err(Error::No(StatusResponse::new(response))),
             _ => Err(Error::Io(io::Error::other(format!(
-                "status: {status:?}, code: {code:?}, information: {information:?}"
+                "status: {status:?}, code: {:?}, information: {:?}",
+                outcome.code, outcome.information
             )))),
         }
     }
@@ -1487,7 +1520,7 @@ mod tests {
     use std::future::Future;
 
     use async_std::sync::{Arc, Mutex};
-    use futures::StreamExt;
+    use futures_util::StreamExt;
     use imap_proto::Status;
 
     macro_rules! mock_client {
@@ -1537,8 +1570,10 @@ mod tests {
             actual_response.parsed(),
             &Response::Data {
                 status: Status::Ok,
-                code: None,
-                information: Some(Cow::Borrowed("Dovecot ready.")),
+                outcome: imap_proto::Outcome {
+                    code: None,
+                    information: Some(Cow::Borrowed("Dovecot ready."))
+                },
             }
         );
     }
@@ -1603,12 +1638,177 @@ mod tests {
         let command = format!("A0001 LOGIN {} {}\r\n", quote!(username), quote!(password));
         let mock_stream = MockStream::new(response);
         let client = mock_client!(mock_stream);
-        if let Ok(session) = client.login(username, password).await {
+        match client.login(username, password).await {
+            Ok(session) => {
+                assert_eq!(
+                    session.stream.inner.written_buf,
+                    command.as_bytes().to_vec(),
+                    "Invalid login command"
+                );
+            }
+            _ => {
+                unreachable!("invalid login");
+            }
+        }
+    }
+
+    #[cfg_attr(feature = "runtime-tokio", tokio::test)]
+    #[cfg_attr(feature = "runtime-async-std", async_std::test)]
+    async fn login_ignores_completion_for_other_command_tag() {
+        let response = b"A9999 NO Other command rejected\r\n\
+                         A0001 OK Logged in\r\n"
+            .to_vec();
+        let client = mock_client!(MockStream::new(response));
+
+        let result = client.login("username", "password").await;
+
+        assert!(
+            result.is_ok(),
+            "LOGIN must use only its matching completion"
+        );
+    }
+
+    #[cfg_attr(feature = "runtime-tokio", tokio::test)]
+    #[cfg_attr(feature = "runtime-async-std", async_std::test)]
+    async fn login_no_response() {
+        let response = b"A0001 NO [AUTHENTICATIONFAILED] Authentication failed.\r\n".to_vec();
+        let mock_stream = MockStream::new(response);
+        let client = mock_client!(mock_stream);
+        let Err((Error::No(response), _)) = client.login("username", "password").await else {
+            unreachable!("login should fail with NO");
+        };
+        assert_eq!(response.code(), None);
+        assert_eq!(
+            response.information(),
+            Some("[AUTHENTICATIONFAILED] Authentication failed.")
+        );
+        assert_eq!(
+            Error::No(response).to_string(),
+            r#"no response: code: None, info: Some("[AUTHENTICATIONFAILED] Authentication failed.")"#
+        );
+    }
+
+    #[cfg_attr(feature = "runtime-tokio", tokio::test)]
+    #[cfg_attr(feature = "runtime-async-std", async_std::test)]
+    async fn login_no_response_with_alert() {
+        let response = b"A0001 NO [ALERT] Please log in via your web browser\r\n".to_vec();
+        let mock_stream = MockStream::new(response);
+        let client = mock_client!(mock_stream);
+        let Err((Error::No(response), _)) = client.login("username", "password").await else {
+            unreachable!("login should fail with NO");
+        };
+        assert_eq!(response.code(), Some(&imap_proto::ResponseCode::Alert));
+        assert_eq!(
+            response.information(),
+            Some("Please log in via your web browser")
+        );
+    }
+
+    #[cfg_attr(feature = "runtime-tokio", tokio::test)]
+    #[cfg_attr(feature = "runtime-async-std", async_std::test)]
+    async fn create_bad_response() {
+        let response = b"A0001 BAD [CLIENTBUG] Invalid mailbox name\r\n".to_vec();
+        let mock_stream = MockStream::new(response);
+        let mut session = mock_session!(mock_stream);
+        let Err(Error::Bad(response)) = session.create("INBOX").await else {
+            unreachable!("create should fail with BAD");
+        };
+        assert_eq!(
+            response.information(),
+            Some("[CLIENTBUG] Invalid mailbox name")
+        );
+    }
+
+    #[cfg_attr(feature = "runtime-tokio", tokio::test)]
+    #[cfg_attr(feature = "runtime-async-std", async_std::test)]
+    async fn login_with_capabilities() {
+        let response = b"A0001 OK [CAPABILITY IMAP4rev1 IDLE MOVE] Logged in\r\n".to_vec();
+        let username = "username";
+        let password = "password";
+        let command = format!("A0001 LOGIN {} {}\r\n", quote!(username), quote!(password));
+        let mock_stream = MockStream::new(response);
+        let client = mock_client!(mock_stream);
+        if let Ok((session, capabilities)) =
+            client.login_with_capabilities(username, password).await
+        {
             assert_eq!(
                 session.stream.inner.written_buf,
                 command.as_bytes().to_vec(),
                 "Invalid login command"
             );
+            let capabilities = capabilities.expect("Capabilities should not be None");
+            assert_eq!(capabilities.len(), 3);
+            assert!(capabilities.has(&Capability::Imap4rev1));
+            assert!(capabilities.has(&Capability::Atom("IDLE".to_string())));
+            assert!(capabilities.has(&Capability::Atom("MOVE".to_string())));
+            assert!(!capabilities.has(&Capability::Atom("ID".to_string())));
+        } else {
+            unreachable!("invalid login");
+        }
+    }
+
+    /// Test parsing the banner of mail.systemausfall.org as returned on 2026-09-30.
+    #[cfg_attr(feature = "runtime-tokio", tokio::test)]
+    #[cfg_attr(feature = "runtime-async-std", async_std::test)]
+    async fn banner_en_dash() {
+        let response = b"* OK [CAPABILITY IMAP4rev1 LOGIN-REFERRALS ID ENABLE IDLE SASL-IR LITERAL+ AUTH=PLAIN AUTH=LOGIN AUTH=XOAUTH2] Logged in \xe2\x80\x93 go ahead!\r\n";
+        let mock_stream = MockStream::new(response.to_vec());
+        let mut session = mock_session!(mock_stream);
+        let response_data = session.read_response().await.unwrap().unwrap();
+        let Response::Data { status, .. } = response_data.parsed() else {
+            panic!("Unexpected parsing result: {response_data:?}");
+        };
+        assert!(matches!(status, imap_proto::rfc3501::Status::Ok));
+    }
+
+    /// Example of a string that mail.systemausfall.org returned on 2026-09-14.
+    #[cfg_attr(feature = "runtime-tokio", tokio::test)]
+    #[cfg_attr(feature = "runtime-async-std", async_std::test)]
+    async fn login_with_capabilities_and_en_dash() {
+        let response = b"A0001 OK [CAPABILITY IMAP4rev1 LOGIN-REFERRALS ID ENABLE IDLE SASL-IR LITERAL+ AUTH=PLAIN AUTH=LOGIN AUTH=XOAUTH2] Logged in \xe2\x80\x93 go ahead!\r\n".to_vec();
+        let username = "username";
+        let password = "password";
+        let command = format!("A0001 LOGIN {} {}\r\n", quote!(username), quote!(password));
+        let mock_stream = MockStream::new(response);
+        let client = mock_client!(mock_stream);
+        let (session, capabilities) = client
+            .login_with_capabilities(username, password)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            session.stream.inner.written_buf,
+            command.as_bytes().to_vec(),
+            "Invalid login command"
+        );
+        let capabilities = capabilities.expect("Capabilities should not be None");
+        assert_eq!(capabilities.len(), 10);
+        assert!(capabilities.has(&Capability::Imap4rev1));
+        assert!(!capabilities.has(&Capability::Atom("MOVE".to_string())));
+        assert!(capabilities.has(&Capability::Atom("IDLE".to_string())));
+        assert!(capabilities.has(&Capability::Atom("ID".to_string())));
+    }
+
+    /// Tests that `login_with_capabilities()` returns None
+    /// if no capabilities are in the response to the LOGIN command.
+    #[cfg_attr(feature = "runtime-tokio", tokio::test)]
+    #[cfg_attr(feature = "runtime-async-std", async_std::test)]
+    async fn login_without_capabilities() {
+        let response = b"A0001 OK Logged in\r\n".to_vec();
+        let username = "username";
+        let password = "password";
+        let command = format!("A0001 LOGIN {} {}\r\n", quote!(username), quote!(password));
+        let mock_stream = MockStream::new(response);
+        let client = mock_client!(mock_stream);
+        if let Ok((session, capabilities)) =
+            client.login_with_capabilities(username, password).await
+        {
+            assert_eq!(
+                session.stream.inner.written_buf,
+                command.as_bytes().to_vec(),
+                "Invalid login command"
+            );
+            assert!(capabilities.is_none());
         } else {
             unreachable!("invalid login");
         }
@@ -2188,7 +2388,7 @@ mod tests {
     #[test]
     fn validate_newline() {
         if let Err(ref e) = validate_str("test\nstring") {
-            if let Error::Validate(ref ve) = e {
+            if let Error::Validate(ve) = e {
                 if ve.0 == '\n' {
                     return;
                 }
@@ -2202,7 +2402,7 @@ mod tests {
     #[allow(unreachable_patterns)]
     fn validate_carriage_return() {
         if let Err(ref e) = validate_str("test\rstring") {
-            if let Error::Validate(ref ve) = e {
+            if let Error::Validate(ve) = e {
                 if ve.0 == '\r' {
                     return;
                 }
@@ -2249,7 +2449,9 @@ mod tests {
             }
             let body_len = body.len();
 
-            let response = format!("* {id} FETCH (RFC822.SIZE {body_len} BODY[] {{{body_len}}}\r\n{body} FLAGS (\\Seen))\r\n");
+            let response = format!(
+                "* {id} FETCH (RFC822.SIZE {body_len} BODY[] {{{body_len}}}\r\n{body} FLAGS (\\Seen))\r\n"
+            );
             writer.write_all(response.as_bytes()).await?;
             writer
                 .write_all(format!("{request_id} OK FETCH completed\r\n").as_bytes())
@@ -2272,7 +2474,7 @@ mod tests {
         tokio::test(flavor = "multi_thread", worker_threads = 2)
     )]
     async fn large_fetch() -> Result<()> {
-        use futures::TryStreamExt;
+        use futures_util::TryStreamExt;
 
         let (client, server) = tokio::io::duplex(4096);
         tokio::spawn(handle_client(server));
@@ -2606,6 +2808,24 @@ mod tests {
         }
     }
 
+    /// Tests IDLE command failing with a BAD response without text.
+    ///
+    /// This is a regression test, async-imap 0.12.0 panicked in this case.
+    #[cfg_attr(feature = "runtime-tokio", tokio::test)]
+    #[cfg_attr(feature = "runtime-async-std", async_std::test)]
+    async fn test_idle_bad_no_information() {
+        let response = b"A0001 BAD\r\n".to_vec();
+        let mock_stream = MockStream::new(response);
+        let session = mock_session!(mock_stream);
+        let mut idle_handle = session.idle();
+        assert!(idle_handle.init().await.is_err());
+        assert_eq!(
+            idle_handle.as_mut().written_buf,
+            b"A0001 IDLE\r\n",
+            "Invalid NOOP command"
+        );
+    }
+
     #[cfg_attr(feature = "runtime-tokio", tokio::test)]
     #[cfg_attr(feature = "runtime-async-std", async_std::test)]
     async fn test_parsing_error() {
@@ -2614,15 +2834,121 @@ mod tests {
         let command = "A0001 NOOP\r\n";
         let mock_stream = MockStream::new(response);
         let mut session = mock_session!(mock_stream);
-        assert!(session
-            .noop()
-            .await
-            .unwrap_err()
-            .to_string()
-            .contains("220 mail.example.org ESMTP Postcow"));
+        assert!(
+            session
+                .noop()
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("220 mail.example.org ESMTP Postcow")
+        );
         assert!(
             session.stream.inner.written_buf == command.as_bytes().to_vec(),
             "Invalid NOOP command"
         );
+    }
+
+    #[cfg_attr(feature = "runtime-async-std", async_std::test)]
+    #[cfg_attr(feature = "runtime-tokio", tokio::test)]
+    async fn append_continuation_preserves_unsolicited_responses() {
+        let mut session = mock_session!(MockStream::new(
+            b"* 8 EXISTS\r\n* 3 RECENT\r\n+ OK\r\nA0001 OK APPEND completed\r\n".to_vec()
+        ));
+        session.append("INBOX", None, None, "body").await.unwrap();
+        assert_eq!(
+            session.unsolicited_responses.try_recv().unwrap(),
+            UnsolicitedResponse::Exists(8)
+        );
+        assert_eq!(
+            session.unsolicited_responses.try_recv().unwrap(),
+            UnsolicitedResponse::Recent(3)
+        );
+    }
+
+    #[cfg_attr(feature = "runtime-async-std", async_std::test)]
+    #[cfg_attr(feature = "runtime-tokio", tokio::test)]
+    async fn append_continuation_skips_abandoned_select_responses() {
+        let mut session = mock_session!(MockStream::new(
+            b"* FLAGS (\\Seen)\r\n* 7 EXISTS\r\nA9999 OK [READ-WRITE] SELECT completed\r\n+ OK\r\nA0001 OK APPEND completed\r\n".to_vec()
+        ));
+        session.append("INBOX", None, None, "body").await.unwrap();
+        assert_eq!(
+            session.stream.inner.written_buf,
+            b"A0001 APPEND \"INBOX\" {4}\r\nbody\r\n".to_vec()
+        );
+    }
+
+    #[cfg_attr(feature = "runtime-async-std", async_std::test)]
+    #[cfg_attr(feature = "runtime-tokio", tokio::test)]
+    async fn append_continuation_ignores_other_tags() {
+        for status in ["OK", "NO", "BAD"] {
+            let response =
+                format!("A9999 {status} previous command\r\n+ OK\r\nA0001 OK APPEND completed\r\n");
+            let mut session = mock_session!(MockStream::new(response.into_bytes()));
+            session.append("INBOX", None, None, "body").await.unwrap();
+        }
+    }
+
+    #[cfg_attr(feature = "runtime-async-std", async_std::test)]
+    #[cfg_attr(feature = "runtime-tokio", tokio::test)]
+    async fn append_continuation_rejects_own_completion_without_literal() {
+        for status in ["OK", "NO", "BAD"] {
+            let response = format!("A0001 {status} APPEND completed\r\n");
+            let mut session = mock_session!(MockStream::new(response.into_bytes()));
+            assert!(session.append("INBOX", None, None, "body").await.is_err());
+            assert_eq!(
+                session.stream.inner.written_buf,
+                b"A0001 APPEND \"INBOX\" {4}\r\n".to_vec()
+            );
+        }
+    }
+
+    #[cfg_attr(feature = "runtime-async-std", async_std::test)]
+    #[cfg_attr(feature = "runtime-tokio", tokio::test)]
+    async fn append_continuation_stops_on_eof() {
+        let mut session = mock_session!(MockStream::new(b"A9999 OK old command\r\n".to_vec()));
+        assert!(session.append("INBOX", None, None, "body").await.is_err());
+        assert_eq!(
+            session.stream.inner.written_buf,
+            b"A0001 APPEND \"INBOX\" {4}\r\n".to_vec()
+        );
+    }
+
+    /// Tests that APPEND body is sent and tagged APPEND response is read even if the server has already sent BYE response.
+    ///
+    /// According to RFC 9051, when BYE is received
+    /// "the client SHOULD continue to read response data from the server until the connection is closed":
+    /// <https://www.rfc-editor.org/info/rfc9051/#section-7.1.5-4>
+    ///
+    /// Practically we will likely fail to finish sending the message body in this case and tagged response will not arrive.
+    #[cfg_attr(feature = "runtime-async-std", async_std::test)]
+    #[cfg_attr(feature = "runtime-tokio", tokio::test)]
+    async fn append_continuation_reads_on_bye() {
+        let mut session = mock_session!(MockStream::new(
+            b"* BYE server closing\r\n+ OK\r\nA0001 OK APPEND completed\r\n".to_vec()
+        ));
+        session.append("INBOX", None, None, "body").await.unwrap();
+        assert_eq!(
+            session.stream.inner.written_buf,
+            b"A0001 APPEND \"INBOX\" {4}\r\nbody\r\n".to_vec()
+        );
+        match session.unsolicited_responses.try_recv().unwrap() {
+            UnsolicitedResponse::Other(response) => {
+                assert!(
+                    matches!(
+                        response.parsed(),
+                        Response::Data {
+                            status: Status::Bye,
+                            outcome: imap_proto::Outcome {
+                                code: None,
+                                information: Some(Cow::Borrowed("server closing"))
+                            }
+                        }
+                    ),
+                    "Unexpected other unsolicited response: {response:?}"
+                );
+            }
+            response => panic!("Unexpected unsolicited response: {response:?}"),
+        };
     }
 }

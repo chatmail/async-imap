@@ -9,9 +9,12 @@ use async_std::{
     future::timeout,
     io::{Read, Write},
 };
-use futures::prelude::*;
-use futures::task::{Context, Poll};
+use futures_util::{
+    Stream, StreamExt as _, TryStreamExt as _,
+    task::{Context, Poll},
+};
 use imap_proto::{RequestId, Response, Status};
+use pin_project::pin_project;
 use stop_token::prelude::*;
 #[cfg(feature = "runtime-tokio")]
 use tokio::{
@@ -40,39 +43,39 @@ use crate::types::ResponseData;
 ///
 /// As long as a [`Handle`] is active, the mailbox cannot be otherwise accessed.
 #[derive(Debug)]
+#[pin_project]
 pub struct Handle<T: Read + Write + Unpin + fmt::Debug> {
+    #[pin]
     session: Session<T>,
     id: Option<RequestId>,
 }
-
-impl<T: Read + Write + Unpin + fmt::Debug> Unpin for Handle<T> {}
 
 impl<T: Read + Write + Unpin + fmt::Debug + Send> Stream for Handle<T> {
     type Item = std::io::Result<ResponseData>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        self.as_mut().session().get_stream().poll_next(cx)
+        self.as_mut().project().session.get_stream().poll_next(cx)
     }
 }
 
 /// A stream of server responses after sending `IDLE`.
 #[derive(Debug)]
 #[must_use = "futures do nothing unless polled"]
+#[pin_project]
 pub struct IdleStream<'a, St> {
+    #[pin]
     stream: &'a mut St,
 }
 
-impl<St: Unpin> Unpin for IdleStream<'_, St> {}
-
 impl<'a, St: Stream + Unpin> IdleStream<'a, St> {
-    unsafe_pinned!(stream: &'a mut St);
-
     pub(crate) fn new(stream: &'a mut St) -> Self {
         IdleStream { stream }
     }
 }
 
-impl<St: futures::stream::FusedStream + Unpin> futures::stream::FusedStream for IdleStream<'_, St> {
+impl<St: futures_util::stream::FusedStream + Unpin> futures_util::stream::FusedStream
+    for IdleStream<'_, St>
+{
     fn is_terminated(&self) -> bool {
         self.stream.is_terminated()
     }
@@ -82,7 +85,7 @@ impl<St: Stream + Unpin> Stream for IdleStream<'_, St> {
     type Item = St::Item;
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        self.stream().poll_next(cx)
+        self.project().stream.poll_next(cx)
     }
 }
 
@@ -106,8 +109,6 @@ impl<T: Read + Write + Unpin + fmt::Debug> AsMut<T> for Handle<T> {
 }
 
 impl<T: Read + Write + Unpin + fmt::Debug + Send> Handle<T> {
-    unsafe_pinned!(session: Session<T>);
-
     pub(crate) fn new(session: Session<T>) -> Handle<T> {
         Handle { session, id: None }
     }
@@ -181,26 +182,30 @@ impl<T: Read + Write + Unpin + fmt::Debug + Send> Handle<T> {
     /// Initialise the idle connection by sending the `IDLE` command to the server.
     pub async fn init(&mut self) -> Result<()> {
         let id = self.session.run_command("IDLE").await?;
-        self.id = Some(id);
         while let Some(res) = self.session.stream.try_next().await? {
             match res.parsed() {
                 Response::Continue { .. } => {
+                    self.id = Some(id);
                     return Ok(());
                 }
                 Response::Done {
                     tag,
                     status,
-                    information,
+                    outcome,
                     ..
                 } => {
-                    if tag == self.id.as_ref().unwrap() {
-                        if let Status::Bad = status {
-                            return Err(std::io::Error::new(
-                                std::io::ErrorKind::ConnectionRefused,
-                                information.as_ref().unwrap().to_string(),
-                            )
-                            .into());
-                        }
+                    if id == *tag
+                        && let Status::Bad = status
+                    {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::ConnectionRefused,
+                            outcome
+                                .information
+                                .as_ref()
+                                .map(|s| s.to_string())
+                                .unwrap_or_default(),
+                        )
+                        .into());
                     }
                     handle_unilateral(res, self.session.unsolicited_responses_tx.clone());
                 }
