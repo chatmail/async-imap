@@ -609,7 +609,7 @@ mod tests {
             .fetch_response_attrs()
             .iter()
             .find_map(|attr| match attr {
-                imap_proto::types::AttributeValue::GmailThrId(id) => Some(*id),
+                imap_proto::AttributeValue::GmailThrId(id) => Some(*id),
                 _ => None,
             });
         assert_eq!(thrid, Some(1278455344230334865));
