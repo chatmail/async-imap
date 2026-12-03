@@ -3,7 +3,7 @@ use std::pin::Pin;
 
 #[cfg(feature = "runtime-async-std")]
 use async_std::io::{Read, Write, WriteExt};
-use bytes::BytesMut;
+use bytes::{Bytes, BytesMut};
 use futures_util::stream::Stream;
 use futures_util::task::{Context, Poll};
 use futures_util::{io, ready};
@@ -25,8 +25,10 @@ pub struct ImapStream<R: Read + Write> {
     /// If the buffer contains less than this, it is a waste of time to try to parse it.
     /// If unknown, set it to 1 so that decoding is attempted when any data is available.
     decode_needs: usize,
-    /// The buffer.
+    /// Buffer for receiving data.
     buffer: BytesMut,
+    /// Buffer for data being parsed.
+    parsee: Bytes,
 
     /// True if the stream should not return any more items.
     ///
@@ -47,6 +49,7 @@ impl<R: Read + Write + Unpin> ImapStream<R> {
         ImapStream {
             inner,
             buffer: BytesMut::with_capacity(Self::CAPACITY_INITIAL),
+            parsee: Bytes::new(),
             decode_needs: 1,
             read_closed: false,
         }
@@ -97,33 +100,24 @@ impl<R: Read + Write + Unpin> ImapStream<R> {
     ///
     /// Returns `None` if the buffer does not contain enough data.
     fn decode(&mut self) -> io::Result<Option<ResponseData>> {
-        if self.buffer.len() < self.decode_needs {
+        if self.parsee.is_empty() && self.buffer.len() < self.decode_needs {
             // We know that there is not enough data to decode anything
             // from previous attempts.
             return Ok(None);
         }
-
-        let block = mem::take(&mut self.buffer);
-
-        let res = ResponseData::try_new_or_recover(block, |buf| {
+        if self.parsee.is_empty() {
+            self.parsee = self.buffer.split().freeze();
+        }
+        let res = ResponseData::try_new_or_recover(self.parsee.clone(), |buf| {
             log::trace!("decode: input: {:?}", std::str::from_utf8(buf));
             match imap_proto::Response::parse(buf) {
                 Ok((remaining, response)) => {
                     // TODO: figure out if we can use a minimum required size for a response.
                     self.decode_needs = 1;
-                    // Would be better to use `buf.split_off()` instead of copying, but the main
-                    // problem is, even if `buf` were `&mut`, `imap_proto::Response::parse()`
-                    // borrowing the whole buffer immutably, so we can't pass it as `&mut` to
-                    // `split_off()`. `parse()` should take an owned buffer and perform splitting on
-                    // its own.
-                    //
-                    // Ok, reserve at least `CAPACITY_INITIAL` to avoid extra reallocations if the
-                    // remainder is a partial next response.
-                    if remaining.len() < Self::CAPACITY_INITIAL {
+                    self.parsee = self.parsee.split_off(self.parsee.len() - remaining.len());
+                    if self.parsee.is_empty() {
                         self.buffer.reserve(Self::CAPACITY_INITIAL);
                     }
-                    self.buffer
-                        .extend_from_slice(&buf[buf.len() - remaining.len()..]);
                     Ok(response)
                 }
                 Err(nom::Err::Incomplete(Needed::Size(min))) => {
@@ -135,16 +129,14 @@ impl<R: Read + Write + Unpin> ImapStream<R> {
                         )));
                     }
                     let decode_needs = received.saturating_add(usize::from(min));
-                    match decode_needs > Self::CAPACITY_MAX {
-                        true => Err(Some(io::Error::other(format!(
+                    if decode_needs > Self::CAPACITY_MAX {
+                        return Err(Some(io::Error::other(format!(
                             "decode: decode_needs ({decode_needs}) > CAPACITY_MAX ({})",
                             Self::CAPACITY_MAX,
-                        )))),
-                        false => {
-                            self.decode_needs = decode_needs;
-                            Err(None)
-                        }
+                        ))));
                     }
+                    self.decode_needs = decode_needs;
+                    Err(None)
                 }
                 Err(nom::Err::Incomplete(_)) => {
                     log::trace!("decode: incomplete data, need unknown number of bytes");
@@ -161,7 +153,13 @@ impl<R: Read + Write + Unpin> ImapStream<R> {
         match res {
             Ok(response) => Ok(Some(response)),
             Err((heads, err)) => {
-                self.buffer = heads;
+                self.parsee.clear();
+                // This may allocate and copy. The underlying problem is
+                // `imap_proto::Response::parse()` borrowing the whole buffer immutably. Ideally,
+                // `parse()` should take an owned buffer and split off the unparsed tail.
+                let buffer = mem::take(&mut self.buffer);
+                self.buffer = BytesMut::from(heads);
+                self.buffer.unsplit(buffer);
                 match err {
                     Some(err) => Err(err),
                     None => Ok(None),
