@@ -425,12 +425,12 @@ pub(crate) fn handle_unilateral(
 mod tests {
     use super::*;
     use async_channel::bounded;
-    use bytes::BytesMut;
+    use bytes::Bytes;
 
     fn input_stream(data: &[&str]) -> Vec<io::Result<ResponseData>> {
         data.iter()
             .map(|line| {
-                let block = BytesMut::from(line.as_bytes());
+                let block = Bytes::copy_from_slice(line.as_bytes());
                 ResponseData::try_new(block, |bytes| -> io::Result<_> {
                     let (remaining, response) = imap_proto::Response::parse(bytes).unwrap();
                     assert_eq!(remaining.len(), 0);
