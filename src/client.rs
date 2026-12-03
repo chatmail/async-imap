@@ -182,6 +182,7 @@ impl<T: Read + Write + Unpin + fmt::Debug + Send> Client<T> {
     /// # Ok(())
     /// # }) }
     /// ```
+    #[expect(clippy::result_large_err)]
     pub async fn login<U: AsRef<str>, P: AsRef<str>>(
         self,
         username: U,
@@ -196,6 +197,7 @@ impl<T: Read + Write + Unpin + fmt::Debug + Send> Client<T> {
     /// Upon sucess returns a [`Session`] instance
     /// and optional capabilities if
     /// the response contained `CAPABILITY` response code.
+    #[expect(clippy::result_large_err)]
     pub async fn login_with_capabilities<U: AsRef<str>, P: AsRef<str>>(
         mut self,
         username: U,
@@ -274,6 +276,7 @@ impl<T: Read + Write + Unpin + fmt::Debug + Send> Client<T> {
     /// # Ok(())
     /// # }) }
     /// ```
+    #[expect(clippy::result_large_err)]
     pub async fn authenticate<A: Authenticator, S: AsRef<str>>(
         mut self,
         auth_type: S,
@@ -289,6 +292,7 @@ impl<T: Read + Write + Unpin + fmt::Debug + Send> Client<T> {
     }
 
     /// This func does the handshake process once the authenticate command is made.
+    #[expect(clippy::result_large_err)]
     async fn do_auth_handshake<A: Authenticator>(
         mut self,
         id: RequestId,

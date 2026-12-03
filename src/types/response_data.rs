@@ -1,12 +1,12 @@
 use std::fmt;
 
-use bytes::BytesMut;
+use bytes::Bytes;
 use imap_proto::{RequestId, Response};
 use self_cell::self_cell;
 
 self_cell!(
     pub struct ResponseData {
-        owner: BytesMut,
+        owner: Bytes,
 
         #[covariant]
         dependent: Response,
