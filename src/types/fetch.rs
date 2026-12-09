@@ -264,4 +264,16 @@ impl Fetch {
             unreachable!()
         }
     }
+
+    /// All attributes of the `FETCH` response, in the order the server sent them.
+    ///
+    /// Use this to read attributes that have no dedicated accessor,
+    /// such as provider-specific extensions like Gmail's `X-GM-THRID`.
+    pub fn fetch_response_attrs(&self) -> &[AttributeValue<'_>] {
+        if let Response::Fetch(_, attrs) = self.response.parsed() {
+            attrs
+        } else {
+            unreachable!()
+        }
+    }
 }
