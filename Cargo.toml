@@ -32,9 +32,9 @@ async-compression = { version = "0.4.15", default-features = false, features = [
 async-std = { version = "1.8.0", default-features = false, features = ["std", "unstable"], optional = true }
 base64 = { version = "0.23.1", default-features = false, features = ["std"] }
 bytes = "1"
-chrono = { version = "0.4", default-features = false, features = ["std"] }
 futures-util = {version = "0.3.15", features = ["io"] }
 imap-proto = "0.17"
+jiff = { version = "1", default-features = false, features = ["std"] }
 log = "0.4.8"
 nom = "8.0"
 pin-project = "1"
