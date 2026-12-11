@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 
-use chrono::{DateTime, FixedOffset};
 use imap_proto::{AttributeValue, BodyStructure, Envelope, MessageSection, Response, SectionPath};
+use jiff::ZonedDateTime;
 
 use super::{Flag, Seq, Uid};
 use crate::types::ResponseData;
@@ -196,7 +196,7 @@ impl Fetch {
     ///
     /// See [section 2.3.3 of RFC 3501](https://tools.ietf.org/html/rfc3501#section-2.3.3) for
     /// details.
-    pub fn internal_date(&self) -> Option<DateTime<FixedOffset>> {
+    pub fn internal_date(&self) -> Option<ZonedDateTime> {
         if let Response::Fetch(_, attrs) = self.response.parsed() {
             attrs
                 .iter()
@@ -205,7 +205,7 @@ impl Fetch {
                     _ => None,
                 })
                 .next()
-                .and_then(|date_time| DateTime::parse_from_str(date_time, DATE_TIME_FORMAT).ok())
+                .and_then(|date_time| ZonedDateTime::strptime(DATE_TIME_FORMAT, date_time).ok())
         } else {
             unreachable!()
         }
