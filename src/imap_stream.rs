@@ -58,7 +58,21 @@ impl<R: Read + Write + Unpin> ImapStream<R> {
             msg.0,
             std::str::from_utf8(&msg.1)
         );
+        self.write_request(msg).await
+    }
 
+    /// Like [`Self::encode`], but logs `log_as` instead of the request.
+    /// Used for requests that contain credentials.
+    pub(crate) async fn encode_redacted(
+        &mut self,
+        msg: Request,
+        log_as: &str,
+    ) -> Result<(), io::Error> {
+        log::trace!("encode: input: {:?}, {:?}", msg.0, log_as);
+        self.write_request(msg).await
+    }
+
+    async fn write_request(&mut self, msg: Request) -> Result<(), io::Error> {
         if let Some(tag) = msg.0 {
             self.inner.write_all(tag.as_bytes()).await?;
             self.inner.write_all(b" ").await?;
