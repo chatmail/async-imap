@@ -1084,6 +1084,7 @@ impl<T: Read + Write + Unpin + fmt::Debug + Send> Session<T> {
     ///  - `UIDNEXT`: The next [`Uid`] of the mailbox.
     ///  - `UIDVALIDITY`: The unique identifier validity value of the mailbox (see [`Uid`]).
     ///  - `UNSEEN`: The number of messages which do not have [`Flag::Seen`] set.
+    ///  - `HIGHESTMODSEQ`: The highest mod sequence of the mailbox, counting modifications made to it.
     ///
     /// `data_items` is a space-separated list enclosed in parentheses.
     pub async fn status<S1: AsRef<str>, S2: AsRef<str>>(
@@ -1502,7 +1503,7 @@ impl<T: Read + Write + Unpin + fmt::Debug> Connection<T> {
     }
 }
 
-fn validate_str(value: &str) -> Result<String> {
+pub(crate) fn validate_str(value: &str) -> Result<String> {
     let quoted = quote!(value);
     if quoted.find('\n').is_some() {
         return Err(Error::Validate(ValidateError('\n')));
