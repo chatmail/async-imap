@@ -206,7 +206,11 @@ impl<T: Read + Write + Unpin + fmt::Debug + Send> Client<T> {
         let u = ok_or_unauth_client_err!(validate_str(username.as_ref()), self);
         let p = ok_or_unauth_client_err!(validate_str(password.as_ref()), self);
 
-        let id = ok_or_unauth_client_err!(self.run_command(&format!("LOGIN {u} {p}")).await, self);
+        let id = ok_or_unauth_client_err!(
+            self.run_command_redacted(&format!("LOGIN {u} {p}"), "LOGIN <redacted>")
+                .await,
+            self
+        );
         loop {
             let Some(res) = ok_or_unauth_client_err!(self.stream.try_next().await, self) else {
                 return Err((Error::ConnectionLost, self));
@@ -324,7 +328,9 @@ impl<T: Read + Write + Unpin + fmt::Debug + Send> Client<T> {
                         base64::engine::general_purpose::STANDARD.encode(raw_response);
 
                     ok_or_unauth_client_err!(
-                        self.conn.run_command_untagged(&auth_response).await,
+                        self.conn
+                            .run_command_untagged_redacted(&auth_response, "<redacted>")
+                            .await,
                         self
                     );
                 }
@@ -1430,6 +1436,36 @@ impl<T: Read + Write + Unpin + fmt::Debug> Connection<T> {
         Ok(request_id)
     }
 
+    /// Like [`Self::run_command`], but logs `log_as` instead of the command.
+    pub(crate) async fn run_command_redacted(
+        &mut self,
+        command: &str,
+        log_as: &str,
+    ) -> Result<RequestId> {
+        let request_id = self.request_ids.next();
+        self.stream
+            .encode_redacted(
+                Request(Some(request_id.clone()), command.as_bytes().into()),
+                log_as,
+            )
+            .await?;
+        self.stream.flush().await?;
+        Ok(request_id)
+    }
+
+    /// Like [`Self::run_command_untagged`], but logs `log_as` instead of the command.
+    pub(crate) async fn run_command_untagged_redacted(
+        &mut self,
+        command: &str,
+        log_as: &str,
+    ) -> Result<()> {
+        self.stream
+            .encode_redacted(Request(None, command.as_bytes().into()), log_as)
+            .await?;
+        self.stream.flush().await?;
+        Ok(())
+    }
+
     /// Execute a command and check that the next response is a matching done.
     pub async fn run_command_and_check_ok(
         &mut self,
@@ -1631,6 +1667,64 @@ mod tests {
             command.as_bytes(),
             "Invalid authenticate command"
         );
+    }
+
+    /// Logger that keeps all messages, to check what gets logged.
+    struct CaptureLogger;
+
+    static CAPTURED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+    impl log::Log for CaptureLogger {
+        fn enabled(&self, _: &log::Metadata<'_>) -> bool {
+            true
+        }
+
+        fn log(&self, record: &log::Record<'_>) {
+            CAPTURED.lock().unwrap().push(record.args().to_string());
+        }
+
+        fn flush(&self) {}
+    }
+
+    fn capture_logs() {
+        static LOGGER: CaptureLogger = CaptureLogger;
+        static INSTALL: std::sync::Once = std::sync::Once::new();
+        INSTALL.call_once(|| {
+            log::set_logger(&LOGGER).unwrap();
+            log::set_max_level(log::LevelFilter::Trace);
+        });
+    }
+
+    #[cfg_attr(feature = "runtime-tokio", tokio::test)]
+    #[cfg_attr(feature = "runtime-async-std", async_std::test)]
+    async fn credentials_stay_out_of_the_trace_log() {
+        capture_logs();
+
+        let client = mock_client!(MockStream::new(b"A0001 OK Logged in\r\n".to_vec()));
+        client.login("username", "login-secret").await.ok().unwrap();
+
+        struct Plain;
+        impl Authenticator for Plain {
+            type Response = Vec<u8>;
+            fn process(&mut self, _: &[u8]) -> Self::Response {
+                b"\0username\0sasl-secret".to_vec()
+            }
+        }
+        let client = mock_client!(MockStream::new(
+            b"+ YmFy\r\nA0001 OK Logged in\r\n".to_vec()
+        ));
+        client.authenticate("PLAIN", Plain).await.ok().unwrap();
+
+        let sasl_response =
+            base64::engine::general_purpose::STANDARD.encode(b"\0username\0sasl-secret");
+        let logs = CAPTURED.lock().unwrap();
+        for secret in ["login-secret", &sasl_response] {
+            assert!(
+                !logs.iter().any(|line| line.contains(secret)),
+                "{secret:?} reached the log"
+            );
+        }
+        assert!(logs.iter().any(|line| line.contains("LOGIN <redacted>")));
     }
 
     #[cfg_attr(feature = "runtime-tokio", tokio::test)]
