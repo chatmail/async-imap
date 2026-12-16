@@ -1152,17 +1152,17 @@ impl<T: Read + Write + Unpin + fmt::Debug + Send> Session<T> {
     pub async fn append(
         &mut self,
         mailbox: impl AsRef<str>,
-        flags: Option<&str>,
+        flags: impl IntoIterator<Item = Flag<'_>>,
         internaldate: Option<&str>,
         content: impl AsRef<[u8]>,
     ) -> Result<()> {
         let content = content.as_ref();
+        let flagstr = iter_join(flags.into_iter().filter(|f| *f != Flag::Recent), " ");
         let id = self
             .run_command(&format!(
-                "APPEND {}{}{}{}{} {{{}}}",
+                "APPEND {} ({}){}{} {{{}}}",
                 validate_str(mailbox.as_ref())?,
-                if flags.is_some() { " " } else { "" },
-                flags.unwrap_or(""),
+                flagstr,
                 if internaldate.is_some() { " " } else { "" },
                 internaldate.unwrap_or(""),
                 content.len()
@@ -1511,6 +1511,38 @@ fn validate_str(value: &str) -> Result<String> {
         return Err(Error::Validate(ValidateError('\r')));
     }
     Ok(quoted)
+}
+
+/// Lovingly borrowed from the cargo crate
+///
+/// Joins an iterator of [std::fmt::Display]'ables into an output writable
+pub(crate) fn iter_join_onto<W, I, T>(mut w: W, iter: I, delim: &str) -> std::fmt::Result
+where
+    W: std::fmt::Write,
+    I: IntoIterator<Item = T>,
+    T: std::fmt::Display,
+{
+    let mut it = iter.into_iter().peekable();
+    while let Some(n) = it.next() {
+        write!(w, "{}", n)?;
+        if it.peek().is_some() {
+            write!(w, "{}", delim)?;
+        }
+    }
+    Ok(())
+}
+
+/// Lovingly borrowed from the cargo crate
+///
+/// Joins an iterator of [std::fmt::Display]'ables to a new [std::string::String].
+pub(crate) fn iter_join<I, T>(iter: I, delim: &str) -> String
+where
+    I: IntoIterator<Item = T>,
+    T: std::fmt::Display,
+{
+    let mut s = String::new();
+    let _ = iter_join_onto(&mut s, iter, delim);
+    s
 }
 
 #[cfg(test)]
@@ -2572,12 +2604,12 @@ mod tests {
             let mock_stream = MockStream::new(response);
             let mut session = mock_session!(mock_stream);
             session
-                .append("INBOX", Some(r"(\Seen)"), None, "foobarbaz")
+                .append("INBOX", [Flag::Seen], None, "foobarbaz")
                 .await
                 .unwrap();
             assert_eq!(
-                session.stream.inner.written_buf,
-                b"A0001 APPEND \"INBOX\" (\\Seen) {9}\r\nfoobarbaz\r\n".to_vec()
+                str::from_utf8(&session.stream.inner.written_buf).unwrap(),
+                "A0001 APPEND \"INBOX\" (\\Seen) {9}\r\nfoobarbaz\r\n"
             );
         }
 
@@ -2590,12 +2622,12 @@ mod tests {
             let mock_stream = MockStream::new(response);
             let mut session = mock_session!(mock_stream);
             session
-                .append("INBOX", Some(r"(\Seen)"), None, "foobarbaz")
+                .append("INBOX", [Flag::Seen], None, "foobarbaz")
                 .await
                 .unwrap();
             assert_eq!(
-                session.stream.inner.written_buf,
-                b"A0001 APPEND \"INBOX\" (\\Seen) {9}\r\nfoobarbaz\r\n".to_vec()
+                str::from_utf8(&session.stream.inner.written_buf).unwrap(),
+                "A0001 APPEND \"INBOX\" (\\Seen) {9}\r\nfoobarbaz\r\n"
             );
             let exists_response = session.unsolicited_responses.recv().await.unwrap();
             assert_eq!(exists_response, UnsolicitedResponse::Exists(3));
@@ -2615,8 +2647,8 @@ mod tests {
                 .await
                 .unwrap_err();
             assert_eq!(
-                session.stream.inner.written_buf,
-                b"A0001 APPEND \"foobar\" {9}\r\n".to_vec()
+                str::from_utf8(&session.stream.inner.written_buf).unwrap(),
+                "A0001 APPEND \"foobar\" () {9}\r\n"
             );
         }
     }
@@ -2893,8 +2925,8 @@ mod tests {
         ));
         session.append("INBOX", None, None, "body").await.unwrap();
         assert_eq!(
-            session.stream.inner.written_buf,
-            b"A0001 APPEND \"INBOX\" {4}\r\nbody\r\n".to_vec()
+            str::from_utf8(&session.stream.inner.written_buf).unwrap(),
+            "A0001 APPEND \"INBOX\" () {4}\r\nbody\r\n"
         );
     }
 
@@ -2917,8 +2949,8 @@ mod tests {
             let mut session = mock_session!(MockStream::new(response.into_bytes()));
             assert!(session.append("INBOX", None, None, "body").await.is_err());
             assert_eq!(
-                session.stream.inner.written_buf,
-                b"A0001 APPEND \"INBOX\" {4}\r\n".to_vec()
+                str::from_utf8(&session.stream.inner.written_buf).unwrap(),
+                "A0001 APPEND \"INBOX\" () {4}\r\n",
             );
         }
     }
@@ -2929,8 +2961,8 @@ mod tests {
         let mut session = mock_session!(MockStream::new(b"A9999 OK old command\r\n".to_vec()));
         assert!(session.append("INBOX", None, None, "body").await.is_err());
         assert_eq!(
-            session.stream.inner.written_buf,
-            b"A0001 APPEND \"INBOX\" {4}\r\n".to_vec()
+            str::from_utf8(&session.stream.inner.written_buf).unwrap(),
+            "A0001 APPEND \"INBOX\" () {4}\r\n",
         );
     }
 
@@ -2949,8 +2981,8 @@ mod tests {
         ));
         session.append("INBOX", None, None, "body").await.unwrap();
         assert_eq!(
-            session.stream.inner.written_buf,
-            b"A0001 APPEND \"INBOX\" {4}\r\nbody\r\n".to_vec()
+            str::from_utf8(&session.stream.inner.written_buf).unwrap(),
+            "A0001 APPEND \"INBOX\" () {4}\r\nbody\r\n"
         );
         match session.unsolicited_responses.try_recv().unwrap() {
             UnsolicitedResponse::Other(response) => {
