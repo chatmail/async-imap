@@ -71,7 +71,11 @@ impl Capabilities {
                 return self.has(&Capability::Auth(val.into())); // TODO: avoid clone
             }
         }
-        self.has(&Capability::Atom(s.into())) // TODO: avoid clone
+        // Capability atoms are case-insensitive (RFC 3501 section 9), so a server
+        // may advertise e.g. `uidplus` or `Move`.
+        self.0
+            .iter()
+            .any(|c| matches!(c, Capability::Atom(a) if a.eq_ignore_ascii_case(s)))
     }
 
     /// Iterate over all the server's capabilities
