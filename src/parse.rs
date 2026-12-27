@@ -481,6 +481,28 @@ mod tests {
 
     #[cfg_attr(feature = "runtime-tokio", tokio::test)]
     #[cfg_attr(feature = "runtime-async-std", async_std::test)]
+    async fn parse_capability_atom_case_insensitive_test() {
+        // Capability atoms are case-insensitive, so a server advertising
+        // `uidplus` and `Move` has `UIDPLUS` and `MOVE`.
+        let responses = input_stream(&["* CAPABILITY IMAP4rev1 uidplus Move\r\n"]);
+        let mut stream = async_std::stream::from_iter(responses);
+
+        let (send, recv) = bounded(10);
+        let id = RequestId("A0001".into());
+        let capabilities = parse_capabilities(&mut stream, send, id).await.unwrap();
+
+        // shouldn't be any unexpected responses parsed
+        assert!(recv.is_empty());
+        assert_eq!(capabilities.len(), 3);
+        for e in &["UIDPLUS", "uidplus", "UidPlus", "MOVE", "move", "Move"] {
+            assert!(capabilities.has_str(e), "{e} should be present");
+        }
+        assert!(!capabilities.has_str("CONDSTORE"));
+        assert!(!capabilities.has_str("UIDPLUS2"));
+    }
+
+    #[cfg_attr(feature = "runtime-tokio", tokio::test)]
+    #[cfg_attr(feature = "runtime-async-std", async_std::test)]
     #[should_panic]
     async fn parse_capability_invalid_test() {
         let (send, recv) = bounded(10);
